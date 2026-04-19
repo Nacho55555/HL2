@@ -1,0 +1,285 @@
+import { useState, useCallback } from "react";
+import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, ReferenceLine, Cell } from "recharts";
+
+const parseCSV = (text) => {
+  const lines = text.trim().split("\n");
+  const headers = lines[0].split(",").map(h => h.trim());
+  return lines.slice(1).map(line => {
+    const vals = line.split(",");
+    return {
+      time: vals[0]?.trim(),
+      coin: vals[1]?.trim(),
+      dir: vals[2]?.trim(),
+      px: parseFloat(vals[3]) || 0,
+      sz: parseFloat(vals[4]) || 0,
+      ntl: parseFloat(vals[5]) || 0,
+      fee: parseFloat(vals[6]) || 0,
+      closedPnl: parseFloat(vals[7]) || 0,
+    };
+  }).filter(r => r.coin);
+};
+
+const groupIntoTrades = (fills) => {
+  const trades = [];
+  const openPositions = {};
+
+  fills.forEach(fill => {
+    const key = fill.coin;
+    const dir = fill.dir?.toLowerCase() || "";
+    const isOpen = dir.includes("open") || dir === "buy";
+    const isClose = dir.includes("close") || dir === "sell";
+
+    if (isOpen) {
+      if (!openPositions[key]) openPositions[key] = { fills: [], openTime: fill.time, coin: fill.coin, dir: fill.dir };
+      openPositions[key].fills.push(fill);
+    } else if (isClose && openPositions[key]) {
+      openPositions[key].fills.push(fill);
+      const pos = openPositions[key];
+      const closedPnl = pos.fills.reduce((sum, f) => sum + (f.closedPnl || 0), 0);
+      const fees = pos.fills.reduce((sum, f) => sum + (f.fee || 0), 0);
+      const netPnl = closedPnl - fees;
+      trades.push({
+        coin: pos.coin,
+        dir: pos.dir,
+        openTime: pos.openTime,
+        closeTime: fill.time,
+        grossPnl: closedPnl,
+        fees,
+        netPnl,
+        fills: pos.fills,
+      });
+      delete openPositions[key];
+    } else if (isClose) {
+      // Standalone close with pnl
+      const netPnl = (fill.closedPnl || 0) - (fill.fee || 0);
+      trades.push({
+        coin: fill.coin,
+        dir: fill.dir,
+        openTime: fill.time,
+        closeTime: fill.time,
+        grossPnl: fill.closedPnl || 0,
+        fees: fill.fee || 0,
+        netPnl,
+        fills: [fill],
+      });
+    }
+  });
+
+  return trades;
+};
+
+const calcStats = (trades) => {
+  if (!trades.length) return null;
+  const wins = trades.filter(t => t.netPnl > 0);
+  const losses = trades.filter(t => t.netPnl < 0);
+  const totalPnl = trades.reduce((s, t) => s + t.netPnl, 0);
+  const totalFees = trades.reduce((s, t) => s + t.fees, 0);
+  const avgWin = wins.length ? wins.reduce((s, t) => s + t.netPnl, 0) / wins.length : 0;
+  const avgLoss = losses.length ? losses.reduce((s, t) => s + t.netPnl, 0) / losses.length : 0;
+  const grossWins = wins.reduce((s, t) => s + t.netPnl, 0);
+  const grossLosses = Math.abs(losses.reduce((s, t) => s + t.netPnl, 0));
+  const profitFactor = grossLosses > 0 ? (grossWins / grossLosses).toFixed(2) : "∞";
+  const winRate = ((wins.length / trades.length) * 100).toFixed(1);
+  const expectancy = (totalPnl / trades.length).toFixed(2);
+  const maxWin = wins.length ? Math.max(...wins.map(t => t.netPnl)) : 0;
+  const maxLoss = losses.length ? Math.min(...losses.map(t => t.netPnl)) : 0;
+
+  // Running PnL for equity curve
+  let running = 0;
+  const equity = trades.map((t, i) => {
+    running += t.netPnl;
+    return { name: i + 1, pnl: parseFloat(running.toFixed(2)) };
+  });
+
+  // Per coin breakdown
+  const byCoin = {};
+  trades.forEach(t => {
+    if (!byCoin[t.coin]) byCoin[t.coin] = { coin: t.coin, trades: 0, pnl: 0, wins: 0 };
+    byCoin[t.coin].trades++;
+    byCoin[t.coin].pnl += t.netPnl;
+    if (t.netPnl > 0) byCoin[t.coin].wins++;
+  });
+
+  return { wins: wins.length, losses: losses.length, totalPnl, totalFees, avgWin, avgLoss, profitFactor, winRate, expectancy, maxWin, maxLoss, equity, byCoin: Object.values(byCoin), total: trades.length };
+};
+
+const StatCard = ({ label, value, sub, color }) => (
+  <div style={{ background: "#1a1a2e", borderRadius: 12, padding: "16px 20px", minWidth: 140 }}>
+    <div style={{ color: "#888", fontSize: 11, textTransform: "uppercase", letterSpacing: 1, marginBottom: 6 }}>{label}</div>
+    <div style={{ color: color || "#fff", fontSize: 22, fontWeight: 700 }}>{value}</div>
+    {sub && <div style={{ color: "#666", fontSize: 11, marginTop: 4 }}>{sub}</div>}
+  </div>
+);
+
+export default function App() {
+  const [trades, setTrades] = useState([]);
+  const [stats, setStats] = useState(null);
+  const [raw, setRaw] = useState([]);
+  const [dragging, setDragging] = useState(false);
+
+  const processFile = (text) => {
+    const fills = parseCSV(text);
+    const grouped = groupIntoTrades(fills);
+    setRaw(fills);
+    setTrades(grouped);
+    setStats(calcStats(grouped));
+  };
+
+  const onDrop = useCallback((e) => {
+    e.preventDefault();
+    setDragging(false);
+    const file = e.dataTransfer.files[0];
+    if (file) {
+      const reader = new FileReader();
+      reader.onload = (ev) => processFile(ev.target.result);
+      reader.readAsText(file);
+    }
+  }, []);
+
+  const onFileInput = (e) => {
+    const file = e.target.files[0];
+    if (file) {
+      const reader = new FileReader();
+      reader.onload = (ev) => processFile(ev.target.result);
+      reader.readAsText(file);
+    }
+  };
+
+  const bgMain = "#0d0d1a";
+  const bgCard = "#1a1a2e";
+
+  return (
+    <div style={{ minHeight: "100vh", background: bgMain, color: "#fff", fontFamily: "'Inter', sans-serif", padding: 24 }}>
+      <div style={{ maxWidth: 1100, margin: "0 auto" }}>
+        <div style={{ marginBottom: 32 }}>
+          <h1 style={{ fontSize: 26, fontWeight: 800, margin: 0, background: "linear-gradient(90deg, #7c3aed, #06b6d4)", WebkitBackgroundClip: "text", WebkitTextFillColor: "transparent" }}>
+            Hyperliquid Trade Analytics
+          </h1>
+          <p style={{ color: "#666", marginTop: 6, fontSize: 13 }}>Upload your trade_history.csv to see stats, equity curve, and per-coin breakdown</p>
+        </div>
+
+        {/* Upload */}
+        <div
+          onDrop={onDrop}
+          onDragOver={(e) => { e.preventDefault(); setDragging(true); }}
+          onDragLeave={() => setDragging(false)}
+          style={{
+            border: `2px dashed ${dragging ? "#7c3aed" : "#333"}`,
+            borderRadius: 16,
+            padding: "40px 24px",
+            textAlign: "center",
+            marginBottom: 32,
+            transition: "border-color 0.2s",
+            cursor: "pointer",
+            background: dragging ? "#1a1a2e" : "transparent"
+          }}
+          onClick={() => document.getElementById("fileInput").click()}
+        >
+          <div style={{ fontSize: 36, marginBottom: 8 }}>📂</div>
+          <div style={{ color: "#aaa", fontSize: 14 }}>Drop your <strong style={{ color: "#fff" }}>trade_history.csv</strong> here or click to upload</div>
+          <input id="fileInput" type="file" accept=".csv" style={{ display: "none" }} onChange={onFileInput} />
+        </div>
+
+        {stats && (
+          <>
+            {/* Stats Grid */}
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 12, marginBottom: 24 }}>
+              <StatCard label="Total Net P&L" value={`$${stats.totalPnl.toFixed(2)}`} color={stats.totalPnl >= 0 ? "#22c55e" : "#ef4444"} />
+              <StatCard label="Win Rate" value={`${stats.winRate}%`} sub={`${stats.wins}W / ${stats.losses}L`} color="#06b6d4" />
+              <StatCard label="Total Trades" value={stats.total} />
+              <StatCard label="Profit Factor" value={stats.profitFactor} color={parseFloat(stats.profitFactor) >= 1 ? "#22c55e" : "#ef4444"} />
+              <StatCard label="Avg Winner" value={`$${stats.avgWin.toFixed(2)}`} color="#22c55e" />
+              <StatCard label="Avg Loser" value={`$${stats.avgLoss.toFixed(2)}`} color="#ef4444" />
+              <StatCard label="Expectancy" value={`$${stats.expectancy}`} color={parseFloat(stats.expectancy) >= 0 ? "#22c55e" : "#ef4444"} sub="per trade" />
+              <StatCard label="Total Fees" value={`$${stats.totalFees.toFixed(2)}`} color="#f59e0b" />
+              <StatCard label="Best Trade" value={`$${stats.maxWin.toFixed(2)}`} color="#22c55e" />
+              <StatCard label="Worst Trade" value={`$${stats.maxLoss.toFixed(2)}`} color="#ef4444" />
+            </div>
+
+            {/* Equity Curve */}
+            <div style={{ background: bgCard, borderRadius: 16, padding: 24, marginBottom: 24 }}>
+              <h2 style={{ margin: "0 0 16px", fontSize: 16, fontWeight: 600, color: "#aaa" }}>Equity Curve</h2>
+              <ResponsiveContainer width="100%" height={220}>
+                <BarChart data={stats.equity}>
+                  <XAxis dataKey="name" tick={{ fill: "#555", fontSize: 11 }} />
+                  <YAxis tick={{ fill: "#555", fontSize: 11 }} />
+                  <Tooltip contentStyle={{ background: "#1a1a2e", border: "1px solid #333", borderRadius: 8 }} formatter={(v) => [`$${v}`, "Cumulative P&L"]} />
+                  <ReferenceLine y={0} stroke="#444" />
+                  <Bar dataKey="pnl" radius={[4, 4, 0, 0]}>
+                    {stats.equity.map((entry, i) => (
+                      <Cell key={i} fill={entry.pnl >= 0 ? "#22c55e" : "#ef4444"} />
+                    ))}
+                  </Bar>
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+
+            {/* Per Coin */}
+            <div style={{ background: bgCard, borderRadius: 16, padding: 24, marginBottom: 24 }}>
+              <h2 style={{ margin: "0 0 16px", fontSize: 16, fontWeight: 600, color: "#aaa" }}>Per Asset Breakdown</h2>
+              <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
+                <thead>
+                  <tr style={{ color: "#666", textAlign: "left" }}>
+                    <th style={{ padding: "8px 12px" }}>Asset</th>
+                    <th style={{ padding: "8px 12px" }}>Trades</th>
+                    <th style={{ padding: "8px 12px" }}>Win Rate</th>
+                    <th style={{ padding: "8px 12px" }}>Net P&L</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {stats.byCoin.sort((a, b) => b.pnl - a.pnl).map((c, i) => (
+                    <tr key={i} style={{ borderTop: "1px solid #222" }}>
+                      <td style={{ padding: "10px 12px", fontWeight: 600 }}>{c.coin}</td>
+                      <td style={{ padding: "10px 12px", color: "#aaa" }}>{c.trades}</td>
+                      <td style={{ padding: "10px 12px", color: "#06b6d4" }}>{((c.wins / c.trades) * 100).toFixed(0)}%</td>
+                      <td style={{ padding: "10px 12px", color: c.pnl >= 0 ? "#22c55e" : "#ef4444", fontWeight: 700 }}>${c.pnl.toFixed(2)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Trade Log */}
+            <div style={{ background: bgCard, borderRadius: 16, padding: 24 }}>
+              <h2 style={{ margin: "0 0 16px", fontSize: 16, fontWeight: 600, color: "#aaa" }}>Trade Log</h2>
+              <div style={{ overflowX: "auto" }}>
+                <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
+                  <thead>
+                    <tr style={{ color: "#555", textAlign: "left" }}>
+                      <th style={{ padding: "8px 12px" }}>#</th>
+                      <th style={{ padding: "8px 12px" }}>Asset</th>
+                      <th style={{ padding: "8px 12px" }}>Direction</th>
+                      <th style={{ padding: "8px 12px" }}>Opened</th>
+                      <th style={{ padding: "8px 12px" }}>Closed</th>
+                      <th style={{ padding: "8px 12px" }}>Fees</th>
+                      <th style={{ padding: "8px 12px" }}>Net P&L</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {trades.map((t, i) => (
+                      <tr key={i} style={{ borderTop: "1px solid #222" }}>
+                        <td style={{ padding: "10px 12px", color: "#555" }}>{i + 1}</td>
+                        <td style={{ padding: "10px 12px", fontWeight: 600 }}>{t.coin}</td>
+                        <td style={{ padding: "10px 12px", color: t.dir?.toLowerCase().includes("long") || t.dir?.toLowerCase() === "buy" ? "#22c55e" : "#ef4444" }}>{t.dir}</td>
+                        <td style={{ padding: "10px 12px", color: "#666", fontSize: 11 }}>{t.openTime}</td>
+                        <td style={{ padding: "10px 12px", color: "#666", fontSize: 11 }}>{t.closeTime}</td>
+                        <td style={{ padding: "10px 12px", color: "#f59e0b" }}>${t.fees.toFixed(3)}</td>
+                        <td style={{ padding: "10px 12px", fontWeight: 700, color: t.netPnl >= 0 ? "#22c55e" : "#ef4444" }}>${t.netPnl.toFixed(2)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </>
+        )}
+
+        {!stats && trades.length === 0 && (
+          <div style={{ textAlign: "center", color: "#444", marginTop: 60, fontSize: 14 }}>
+            Upload a CSV to get started
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
